@@ -1,21 +1,23 @@
 local m, s, o
 local openclash = "openclash"
-local uci = luci.model.uci.cursor()
 local fs = require "luci.openclash"
 local SYS = require "luci.sys"
+local DISP = require "luci.dispatcher"
+local HTTP = require "luci.http"
+local UTIL = require "luci.util"
 local sid = arg[1]
 
-font_red = [[<b style=color:red>]]
-font_green = [[<b style=color:green>]]
+font_red = [[<b class="oc-txt-bad">]]
+font_green = [[<b class="oc-txt-good">]]
 font_off = [[</b>]]
 bold_on = [[<strong>]]
 bold_off = [[</strong>]]
 
 m = Map(openclash, translate("Add Custom DNS Servers"))
 m.pageaction = false
-m.redirect = luci.dispatcher.build_url("admin/services/openclash/config-overwrite")
+m.redirect = DISP.build_url("admin/services/openclash/config-overwrite")
 if m.uci:get(openclash, sid) ~= "dns_servers" then
-	luci.http.redirect(m.redirect)
+	HTTP.redirect(m.redirect)
 	return
 end
 
@@ -78,6 +80,12 @@ o = s:option(Flag, "node_resolve", translate("Node Domain Resolve"), translate("
 o.rmempty = false
 o.default = o.disbled
 
+---- disable-reuse
+o = s:option(Flag, "disable_reuse", translate("Disable Reuse"), translate("Disable Reuse The Connection"))
+o:depends("type", "tls")
+o.rmempty = false
+o.default = o.disbled
+
 ---- Force HTTP/3
 o = s:option(Flag, "http3", translate("Force HTTP/3"), translate("Force HTTP/3 to connect"))
 o:depends("type", "https")
@@ -128,7 +136,7 @@ o:depends("group", "fallback")
 local groupnames,filename
 filename = m.uci:get(openclash, "config", "config_path")
 if filename then
-	groupnames = SYS.exec(string.format('ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "YAML.load_file(\'%s\')[\'proxy-groups\'].each do |i| puts i[\'name\']+\'##\' end" 2>/dev/null',filename))
+	groupnames = SYS.exec(string.format('ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "YAML.load_file(ARGV[0])[\'proxy-groups\'].to_a.each do |i| puts i[\'name\']+\'##\' end" %s 2>/dev/null',UTIL.shellquote(filename)))
 	if groupnames then
 		for groupname in string.gmatch(groupnames, "([^'##\n']+)##") do
 			if groupname ~= nil and groupname ~= "" then
@@ -138,7 +146,7 @@ if filename then
 	end
 end
 
-m.uci:foreach("openclash", "groups",
+m.uci:foreach("openclash", "proxy_groups",
 function(s)
 	if s.name ~= "" and s.name ~= nil then
 		o:value(s.name)
@@ -161,7 +169,7 @@ o.inputtitle = translate("Commit Settings")
 o.inputstyle = "apply"
 o.write = function()
 	m.uci:commit(openclash)
-	luci.http.redirect(m.redirect)
+	HTTP.redirect(m.redirect)
 end
 
 o = a:option(Button,"Back", " ")
@@ -169,8 +177,13 @@ o.inputtitle = translate("Back Settings")
 o.inputstyle = "reset"
 o.write = function()
 	m.uci:revert(openclash, sid)
-	luci.http.redirect(m.redirect)
+	HTTP.redirect(m.redirect)
 end
 
-m:append(Template("openclash/toolbar_show"))
+local render_children = m.render_children
+m.render_children = function(self, ...)
+	fs.render_page_head()
+	render_children(self, ...)
+end
+
 return m

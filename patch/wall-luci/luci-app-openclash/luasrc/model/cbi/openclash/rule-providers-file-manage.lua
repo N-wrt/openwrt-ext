@@ -10,16 +10,17 @@ local fs = require "luci.openclash"
 local uci = require "luci.model.uci".cursor()
 
 local g,h={}
-for n,m in ipairs(fs.glob("/etc/openclash/rule_provider/*"))do
-h=fs.stat(m)
+for _,name in ipairs(fs.listdir("/etc/openclash/rule_provider/")) do
+h=fs.stat("/etc/openclash/rule_provider/" .. name)
 if h then
-g[n]={}
-g[n].num=string.format(n)
-g[n].name=fs.basename(m)
-g[n].mtime=os.date("%Y-%m-%d %H:%M:%S",h.mtime)
-g[n].size=fs.filesize(h.size)
-g[n].remove=0
-g[n].enable=false
+local row=#g+1
+g[row]={}
+g[row].num=string.format(row)
+g[row].name=name
+g[row].mtime=os.date("%Y-%m-%d %H:%M:%S",h.mtime)
+g[row].size=fs.filesize(h.size)
+g[row].remove=0
+g[row].enable=false
 end
 end
 
@@ -38,12 +39,11 @@ g.inputstyle="apply"
 Button.render(g,n,h)
 end
 btned1.write=function(h,n)
-	local file_path = "etc/openclash/rule_provider/" .. fs.basename(g[n].name)
-	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "rule-providers-file-manage", "%s") %file_path)
+	local file_path = "/etc/openclash/rule_provider/" .. fs.basename(g[n].name)
+	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "rule-providers-file-manage") .. "?file=" .. HTTP.urlencode(file_path))
 end
 
 btndl2 = tb2:option(Button,"download2",translate("Download Config"))
-btndl2.template="openclash/other_button"
 btndl2.render=function(m,n,h)
 m.inputstyle="remove"
 Button.render(m,n,h)
@@ -53,7 +53,7 @@ btndl2.write = function (h,n)
 	sPath = "/etc/openclash/rule_provider/"..g[n].name
 	sFile = NXFS.basename(sPath)
 	if fs.isdirectory(sPath) then
-		fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
+		fd = io.popen('tar -C %s -cz .' % {UTIL.shellquote(sPath)}, "r")
 		sFile = sFile .. ".tar.gz"
 	else
 		fd = nixio.open(sPath, "r")
@@ -119,5 +119,10 @@ o.write = function()
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "config"))
 end
 
-rule_form:append(Template("openclash/toolbar_show"))
+local render_children = rule_form.render_children
+rule_form.render_children = function(self, ...)
+	fs.render_page_head()
+	render_children(self, ...)
+end
+
 return rule_form

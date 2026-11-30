@@ -13,7 +13,6 @@ return view.extend({
         return Promise.all([
             uci.load('nikki'),
             network.getNetworks(),
-
         ]);
     },
     render: function (data) {
@@ -113,6 +112,19 @@ return view.extend({
         o.datatype = 'ipaddrport(1)';
         o.placeholder = _('Unmodified');
 
+        o = s.taboption('external_control', form.Value, 'api_tls_listen', _('API TLS Listen'));
+        o.datatype = 'ipaddrport(1)';
+        o.placeholder = _('Unmodified');
+
+        o = s.taboption('external_control', form.Value, 'api_tls_cert', _('API TLS Cert'));
+        o.placeholder = _('Unmodified');
+
+        o = s.taboption('external_control', form.Value, 'api_tls_key', _('API TLS Key'));
+        o.placeholder = _('Unmodified');
+
+        o = s.taboption('external_control', form.Value, 'api_tls_ech_key', _('API TLS ECH Key'));
+        o.placeholder = _('Unmodified');
+
         o = s.taboption('external_control', form.Value, 'api_secret', _('API Secret'));
         o.password = true;
         o.placeholder = _('Unmodified');
@@ -189,6 +201,7 @@ return view.extend({
         o.value('system', 'System');
         o.value('gvisor', 'gVisor');
         o.value('mixed', 'Mixed');
+        o.value('mips', 'Mips');
 
         o = s.taboption('tun', form.Value, 'tun_mtu', _('MTU'));
         o.datatype = 'uinteger';
@@ -287,12 +300,6 @@ return view.extend({
         o.value('0', _('Disable'));
         o.value('1', _('Enable'));
 
-        o = s.taboption('dns', form.ListValue, 'dns_direct_nameserver_follow_policy', _('Direct Nameserver Follow Policy'));
-        o.optional = true;
-        o.placeholder = _('Unmodified');
-        o.value('0', _('Disable'));
-        o.value('1', _('Enable'));
-
         o = s.taboption('dns', form.ListValue, 'dns_system_hosts', _('Use System Hosts'));
         o.optional = true;
         o.placeholder = _('Unmodified');
@@ -346,6 +353,31 @@ return view.extend({
         so.value('fallback');
 
         so = o.subsection.option(form.DynamicList, 'nameserver', _('Nameserver'));
+
+        o = s.taboption('dns', form.Flag, 'dns_proxy_server_nameserver_policy', _('Overwrite Proxy Server Nameserver Policy'));
+        o.rmempty = false;
+
+        o = s.taboption('dns', form.SectionValue, '_dns_proxy_server_nameserver_policies', form.TableSection, 'proxy_server_nameserver_policy', _('Edit Proxy Server Nameserver Policies'));
+        o.retain = true;
+        o.depends('dns_proxy_server_nameserver_policy', '1');
+
+        o.subsection.addremove = true;
+        o.subsection.anonymous = true;
+        o.subsection.sortable = true;
+
+        so = o.subsection.option(form.Flag, 'enabled', _('Enable'));
+        so.rmempty = false;
+
+        so = o.subsection.option(form.Value, 'matcher', _('Matcher'));
+        so.rmempty = false;
+
+        so = o.subsection.option(form.DynamicList, 'nameserver', _('Nameserver'));
+
+        o = s.taboption('dns', form.ListValue, 'dns_direct_nameserver_follow_policy', _('Direct Nameserver Follow Policy'));
+        o.optional = true;
+        o.placeholder = _('Unmodified');
+        o.value('0', _('Disable'));
+        o.value('1', _('Enable'));
 
         o = s.taboption('dns', form.Flag, 'dns_nameserver_policy', _('Overwrite Nameserver Policy'));
         o.rmempty = false;

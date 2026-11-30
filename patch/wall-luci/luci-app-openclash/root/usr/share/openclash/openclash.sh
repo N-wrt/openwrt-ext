@@ -1,36 +1,66 @@
-#!/bin/bash
+#!/bin/sh
 . /lib/functions.sh
 . /usr/share/openclash/ruby.sh
 . /usr/share/openclash/openclash_ps.sh
 . /usr/share/openclash/log.sh
-. /lib/functions/procd.sh
 . /usr/share/openclash/openclash_curl.sh
 . /usr/share/openclash/uci.sh
 
+# One global lock: an update runs Ruby checks, core validation and the firewall/DNS
+# fallback, concurrent runs would multiply peak memory.
 set_lock() {
+   mkdir -p /tmp/lock
    exec 889>"/tmp/lock/openclash_subs.lock" 2>/dev/null
    flock -x 889 2>/dev/null
 }
 
 del_lock() {
    flock -u 889 2>/dev/null
-   rm -rf "/tmp/lock/openclash_subs.lock" 2>/dev/null
 }
 
-set_lock
+update_interval=0
+[ "$2" = "loop" ] && update_interval="$3"
+case "$update_interval" in
+   ''|*[!0-9]*) update_interval=0 ;;
+esac
+
+subscribe_update_due()
+{
+   local now last
+   now=$(date +%s)
+   last=$(cat "$update_state" 2>/dev/null)
+   case "$last" in
+      ''|*[!0-9]*) last=0 ;;
+   esac
+   [ $((now - last)) -ge $((update_interval * 60)) ]
+}
+if [ "$update_interval" -gt 0 ] && [ -n "$1" ]; then
+   update_state="/tmp/openclash_cfg_update_$(printf '%s' "$1" | md5sum | cut -c1-8)"
+   subscribe_update_due || exit 0
+   # loop jobs queue so a scheduled refresh is not dropped when another one runs
+   set_lock
+   # another job may have finished this subscription while this one was waiting
+   if ! subscribe_update_due; then
+      del_lock
+      exit 0
+   fi
+else
+   set_lock
+fi
 
 LOGTIME=$(echo $(date "+%Y-%m-%d %H:%M:%S"))
 LOG_FILE="/tmp/openclash.log"
-CFG_FILE="/tmp/yaml_sub_tmp_config.yaml"
 CRON_FILE="/etc/crontabs/root"
 CONFIG_PATH=$(uci_get_config "config_path")
-servers_update=$(uci_get_config "servers_update")
 router_self_proxy=$(uci_get_config "router_self_proxy" || echo 1)
 FW4=$(command -v fw4)
 CLASH="/etc/openclash/clash"
 CLASH_CONFIG="/etc/openclash"
 restart=0
 only_download=0
+norestart=0
+exit_code=0
+[ "$2" = "norestart" ] && norestart=1
 
 inc_job_counter
 
@@ -51,71 +81,128 @@ config_test()
 {
    if [ -f "$CLASH" ]; then
       LOG_OUT "Config File Download Successful, Test If There is Any Errors..."
-      test_info=$($CLASH -t -d $CLASH_CONFIG -f "$CFG_FILE")
+      local test_status
+      test_info=$("$CLASH" -t -d "$CLASH_CONFIG" -f "$CFG_FILE" -age-secret-key "$SECRET_KEY" 2>&1)
+      test_status=$?
       local IFS=$'\n'
       for i in $test_info; do
          if [ -n "$(echo "$i" |grep "configuration file")" ]; then
-            local info=$(echo "$i" |sed "s# ${CFG_FILE} #【${CONFIG_FILE}】#g")
-            LOG_OUT "$info"
+            local info=$(echo "$i" |sed "s# ${CFG_FILE} #【${name}】#g")
+            LOG_OUT "$info..."
          else
             echo "$i" >> "$LOG_FILE"
          fi
       done
-      if [ -n "$(echo "$test_info" |grep "test failed")" ]; then
+      if [ "$test_status" -ne 0 ] || [ -n "$(echo "$test_info" |grep "test failed")" ]; then
+         LOG_ERROR "Subscription failed core validation; existing configuration was kept"
          return 1
       fi
-   else
-      return 0
+   fi
+   return 0
+}
+
+yaml_sub_validate()
+{
+   local status
+   status=$(ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e 'puts YAML.subscription_status(ARGV[0])' "$CFG_FILE" 2>/dev/null)
+   if [ $? -ne 0 ]; then
+      status="UNAVAILABLE"
+   fi
+   case "$status" in
+      OK) return 0 ;;
+      EMPTY) LOG_ERROR "Subscription response is empty; existing configuration was kept" ;;
+      INVALID) LOG_ERROR "Subscription is not a valid Clash configuration; existing configuration was kept" ;;
+      NO_PROXIES) LOG_ERROR "Subscription has no proxies or proxy providers; existing configuration was kept" ;;
+      *)
+         # Ruby unavailable: install the download without custom overwrite instead of failing closed
+         LOG_ERROR "Ruby Works Abnormally, Please Check The Ruby Library Depends!"
+         only_download=1
+         return 0 ;;
+   esac
+   return 1
+}
+
+# Subscription addresses carry credentials, the log names only the host.
+url_host()
+{
+   printf '%s' "$1" | sed -E 's|^[A-Za-z][A-Za-z0-9+.-]*://||; s|^[^/?#]*@||; s|[/?#].*$||'
+}
+
+# The core downloads the account's subscription; the token goes over stdin.
+config_download_managed()
+{
+   local core reply
+   core="/etc/openclash/core/clash_meta"
+   [ "$(uci_get_config "small_flash_memory")" = "1" ] && core="/tmp/etc/openclash/core/clash_meta"
+   if ! "$core" -v 2>/dev/null | grep -q oix || ! "$core" oix managed-config --check >/dev/null 2>&1; then
+      OIX_INSTALL_ONLY=1 /usr/share/openclash/openclash_core.sh Oix >/dev/null 2>&1
+      if ! "$core" -v 2>/dev/null | grep -q oix || ! "$core" oix managed-config --check >/dev/null 2>&1; then
+         LOG_ERROR "Config File【$name】Needs The oixCloud Core, Please Install It First"
+         DOWNLOAD_RESULT=1
+         return
+      fi
+   fi
+   LOG_INFO "Config File【$name】Downloading Through The Core..."
+   reply=$(printf '{"token":"%s","output":"%s"}' "$oix_token" "$CFG_FILE" | lua -e '
+      local fs = require "luci.openclash"
+      local json = require "luci.jsonc"
+      local request = json.parse(io.read("*a"))
+      local reply = fs.oix_cli("managed-config", request)
+      if not reply then
+         print("error=The oixCloud core is not installed or too old; install it from the Core settings and try again")
+         os.exit(1)
+      end
+      if reply.error then
+         print("error=" .. tostring(reply.error):gsub("[\r\n]", " "))
+         os.exit(1)
+      end
+   ' 2>/dev/null)
+   DOWNLOAD_RESULT=$?
+   if [ "$DOWNLOAD_RESULT" -ne 0 ]; then
+      LOG_OUT "Config File【$name】Download Failed:【$(printf '%s\n' "$reply" | sed -n 's/^error=//p')】"
+      DOWNLOAD_RESULT=1
    fi
 }
 
 config_download()
 {
-LOG_OUT "Tip: Config File【$name】Downloading User-Agent【$sub_ua】..."
-if [ -n "$subscribe_url_param" ]; then
-   if [ -n "$c_address" ]; then
-      LOG_INFO "Tip: Config File【$name】Downloading URL【$c_address$subscribe_url_param】..."
-      DOWNLOAD_URL="${c_address}${subscribe_url_param}"
-      DOWNLOAD_PARAM="$sub_ua"
-   else
-      LOG_INFO "Tip: Config File【$name】Downloading URL【https://api.dler.io/sub$subscribe_url_param】..."
-      DOWNLOAD_URL="https://api.dler.io/sub${subscribe_url_param}"
-      DOWNLOAD_PARAM="$sub_ua"
-   fi
-else
-   LOG_INFO "Tip: Config File【$name】Downloading URL【$subscribe_url】..."
-   DOWNLOAD_URL="${subscribe_url}"
-   DOWNLOAD_PARAM="$sub_ua"
+if [ -n "$oix_token" ]; then
+   config_download_managed
+   return
 fi
-DOWNLOAD_FILE_CURL "$DOWNLOAD_URL" "$CFG_FILE" "$DOWNLOAD_PARAM"
+local DEFER_ETAG_SAVE=1
+LOG_TIP "Config File【$name】Downloading User-Agent【$sub_ua】..."
+if [ -n "$sub_headers" ]; then
+   LOG_TIP "Config File【$name】Custom Headers【$(echo "$sub_headers" | tr '\n' ',' | sed 's/,$//')】..."
+fi
+if [ -n "$subscribe_url_param" ] && [ -n "$c_address" ]; then
+   LOG_INFO "Config File【$name】Downloading URL【$(url_host "$c_address")】..."
+   DOWNLOAD_URL="${c_address}${subscribe_url_param}"
+fi
+if [ -z "$DOWNLOAD_URL" ]; then
+   LOG_INFO "Config File【$name】Downloading URL【$(url_host "$subscribe_url")】..."
+   DOWNLOAD_URL="${subscribe_url}"
+fi
+DOWNLOAD_PARAM="$sub_ua"
+DOWNLOAD_FILE_CURL "$DOWNLOAD_URL" "$CFG_FILE" "$CONFIG_FILE" "$DOWNLOAD_PARAM" "$SECRET_KEY" "$sub_headers"
+DOWNLOAD_RESULT=$?
 }
 
 config_cus_up()
 {
-	if [ -z "$CONFIG_PATH" ]; then
-      for file_name in /etc/openclash/config/*
-      do
-         if [ -f "$file_name" ]; then
-            CONFIG_PATH=$file_name
-            break
-         fi
-      done
-      uci -q set openclash.config.config_path="$CONFIG_PATH"
-      uci commit openclash
-	fi
-	if [ -z "$subscribe_url_param" ]; then
-	   if [ -n "$key_match_param" ] || [ -n "$key_ex_match_param" ]; then
-	      LOG_OUT "Config File【$name】is Replaced Successfully, Start Picking Nodes..."	      
-	      ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-	      begin
+   if [ -z "$subscribe_url_param" ]; then
+      if [ -n "$key_match_param" ] || [ -n "$key_ex_match_param" ]; then
+         LOG_OUT "Config File【$name】Start Picking Nodes..."
+         OC_CFG_FILE="$CFG_FILE" OC_KEY_MATCH="$key_match_param" OC_KEY_EX_MATCH="$key_ex_match_param" ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
+         begin
             threads = [];
-	         Value = YAML.load_file('$CONFIG_FILE');
-	         if Value.has_key?('proxies') and not Value['proxies'].to_a.empty? then
-	            Value['proxies'].reverse.each{
-	            |x|
-                  if not '$key_match_param'.empty? then
-                     threads << Thread.new {
-                        if not /$key_match_param/i =~ x['name'] then
+            Value = YAML.load_file(ENV['OC_CFG_FILE']);
+            if Value.is_a?(Hash) and Value.has_key?('proxies') and not Value['proxies'].to_a.empty? then
+               Value['proxies'].reverse.each{
+               |x|
+                  if not ENV['OC_KEY_MATCH'].empty? then
+                     threads << YAML::Inline.new {
+                        if not Regexp.new(ENV['OC_KEY_MATCH'], Regexp::IGNORECASE) =~ x['name'] then
                            Value['proxies'].delete(x)
                            Value['proxy-groups'].each{
                               |g|
@@ -129,9 +216,9 @@ config_cus_up()
                         end;
                      };
                   end;
-                  if not '$key_ex_match_param'.empty? then
-                     threads << Thread.new {
-                        if /$key_ex_match_param/i =~ x['name'] then
+                  if not ENV['OC_KEY_EX_MATCH'].empty? then
+                     threads << YAML::Inline.new {
+                        if Regexp.new(ENV['OC_KEY_EX_MATCH'], Regexp::IGNORECASE) =~ x['name'] then
                            if Value['proxies'].include?(x) then
                               Value['proxies'].delete(x)
                               Value['proxy-groups'].each{
@@ -147,120 +234,103 @@ config_cus_up()
                         end;
                      };
                   end;
-	            };
-	         end;
-            if Value.key?('proxy-providers') and not Value['proxy-providers'].nil? then
+               };
+            end;
+            if Value.is_a?(Hash) and Value.key?('proxy-providers') and not Value['proxy-providers'].nil? then
                Value['proxy-providers'].values.each do
                   |i|
-                  threads << Thread.new {
-                     if not '$key_match_param'.empty? then
-                        i['filter'] = '(?i)$key_match_param';
+                  threads << YAML::Inline.new {
+                     if not ENV['OC_KEY_MATCH'].empty? then
+                        i['filter'] = '(?i)' + ENV['OC_KEY_MATCH'];
                      end;
-                     if not '$key_ex_match_param'.empty? then
-                        i['exclude-filter'] = '(?i)$key_ex_match_param';
+                     if not ENV['OC_KEY_EX_MATCH'].empty? then
+                        i['exclude-filter'] = '(?i)' + ENV['OC_KEY_EX_MATCH'];
                      end;
                   };
                end;
             end;
             threads.each(&:join);
-	      rescue Exception => e
-	         YAML.LOG('Error: Filter Proxies Failed,【' + e.message + '】');
-	      ensure
-	         File.open('$CONFIG_FILE','w') {|f| YAML.dump(Value, f)};
-	      end" 2>/dev/null >> $LOG_FILE
-	   fi
-   fi
-   if [ "$servers_update" -eq 1 ]; then
-      LOG_OUT "Config File【$name】is Replaced Successfully, Start to Reserving..."
-      uci -q set openclash.config.config_update_path="/etc/openclash/config/$name.yaml"
-      uci -q set openclash.config.servers_if_update=1
-      uci commit openclash
-      /usr/share/openclash/yml_groups_get.sh
-      uci -q set openclash.config.servers_if_update=1
-      uci commit openclash
-      /usr/share/openclash/yml_groups_set.sh
-      if [ "$CONFIG_FILE" == "$CONFIG_PATH" ]; then
-         restart=1
+         rescue Exception => e
+            YAML.LOG_ERROR('Filter Proxies Failed,【' + e.message + '】');
+         ensure
+            begin
+               YAML.dump(Value, ENV['OC_CFG_FILE']);
+            rescue Exception => e
+               YAML.LOG_ERROR('Write file failed:【%s】' % [e.message])
+            end
+         end" 2>/dev/null >> $LOG_FILE
       fi
-      LOG_OUT "Config File【$name】Update Successful!"
-      SLOG_CLEAN
-   elif [ "$CONFIG_FILE" == "$CONFIG_PATH" ]; then
-      LOG_OUT "Config File【$name】Update Successful!"
-      restart=1
-   else
-      LOG_OUT "Config File【$name】Update Successful!"
-      SLOG_CLEAN
    fi
-
-   rm -rf /tmp/Proxy_Group 2>/dev/null
 }
 
 config_su_check()
 {
-   LOG_OUT "Config File Test Successful, Check If There is Any Update..."
    sed -i 's/!<str> /!!str /g' "$CFG_FILE" >/dev/null 2>&1
+   if [ "$only_download" -eq 0 ]; then
+      local before_cus_up
+      before_cus_up=$(md5sum "$CFG_FILE" | cut -d' ' -f1)
+      config_cus_up
+      # Re-validate the customized file only when config_cus_up changed it
+      if [ "$(md5sum "$CFG_FILE" | cut -d' ' -f1)" != "$before_cus_up" ] && ! yaml_sub_validate; then
+         config_error
+         return
+      fi
+   fi
+   LOG_OUT "Config File Test Successful, Check If There is Any Update..."
    if [ -f "$CONFIG_FILE" ]; then
-      cmp -s "$BACKPACK_FILE" "$CFG_FILE"
+      cmp -s "$CONFIG_FILE" "$CFG_FILE"
       if [ "$?" -ne 0 ]; then
          LOG_OUT "Config File【$name】Are Updates, Start Replacing..."
-         cp "$CFG_FILE" "$BACKPACK_FILE"
-         #保留规则部分
-         if [ "$servers_update" -eq 1 ] && [ "$only_download" -eq 0 ]; then
-   	        ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-               Value = YAML.load_file('$CONFIG_FILE');
-               Value_1 = YAML.load_file('$CFG_FILE');
-               if Value.key?('rules') or Value.key?('script') or Value.key?('rule-providers') then
-                  if Value.key?('rules') then
-                     Value_1['rules'] = Value['rules']
-                  end;
-                  if Value.key?('script') then
-                     Value_1['script'] = Value['script']
-                  end;
-                  if Value.key?('rule-providers') then
-                     Value_1['rule-providers'] = Value['rule-providers']
-                  end;
-                  File.open('$CFG_FILE','w') {|f| YAML.dump(Value_1, f)};
-               end;
-            " 2>/dev/null
-         fi
-         mv "$CFG_FILE" "$CONFIG_FILE" 2>/dev/null
-         if [ "$only_download" -eq 0 ]; then
-            config_cus_up
-         else
-            LOG_OUT "Config File【$name】Update Successful!"
-            SLOG_CLEAN
-         fi
       else
          LOG_OUT "Config File【$name】No Change, Do Nothing!"
+         [ -n "$NEW_ETAG" ] && SAVE_ETAG_TO_CACHE "$DOWNLOAD_URL" "$NEW_ETAG" "$CONFIG_FILE"
          rm -rf "$CFG_FILE"
-         SLOG_CLEAN
+         return
       fi
    else
       LOG_OUT "Config File【$name】Download Successful, Start To Create..."
-      mv "$CFG_FILE" "$CONFIG_FILE" 2>/dev/null
-      cp "$CONFIG_FILE" "$BACKPACK_FILE"
-      if [ "$only_download" -eq 0 ]; then
-         config_cus_up
-      else
-         LOG_OUT "Config File【$name】Update Successful!"
-         SLOG_CLEAN
-      fi
+   fi
+   # Same-directory temp keeps the replacement atomic and preserves the file mode
+   local temporary="${CONFIG_FILE}.tmp.$$"
+   if ! cp "$CFG_FILE" "$temporary" || ! mv -f "$temporary" "$CONFIG_FILE"; then
+      rm -f "$temporary"
+      LOG_ERROR "Unable to save subscription; existing configuration was kept"
+      config_error
+      return
+   fi
+   rm -f "$CFG_FILE"
+   [ -n "$NEW_ETAG" ] && SAVE_ETAG_TO_CACHE "$DOWNLOAD_URL" "$NEW_ETAG" "$CONFIG_FILE"
+   LOG_OUT "Config File【$name】Update Successful!"
+   if [ -z "$CONFIG_PATH" ]; then
+      uci -q set openclash.config.config_path="$CONFIG_FILE"
+      uci commit openclash
+   fi
+   if [ "$CONFIG_FILE" = "$CONFIG_PATH" ] && [ "$norestart" -eq 0 ]; then
+      restart=1
    fi
 }
 
 config_error()
 {
-   LOG_OUT "Error:【$name】Update Error, Please Try Again Later..."
+   LOG_ERROR "【$name】Subscription update failed; existing configuration was kept"
    rm -rf "$CFG_FILE" 2>/dev/null
-   SLOG_CLEAN
-   return 1
+   exit_code=1
+}
+
+# procd.sh takes its own service lock when sourced, which breaks outside an init
+# script, so the watchdog is signalled through ubus directly.
+signal_watchdog()
+{
+   local signal
+   signal=$(kill -l "$1" 2>/dev/null) || return 1
+   ubus call service signal "{\"name\":\"openclash-watchdog\",\"signal\":$signal}" >/dev/null 2>&1
 }
 
 change_dns()
 {
    if pidof clash >/dev/null; then
       /etc/init.d/openclash reload "restore" >/dev/null 2>&1
-      procd_send_signal "openclash" "openclash-watchdog" CONT
+      signal_watchdog CONT
    fi
 }
 
@@ -268,48 +338,23 @@ config_download_direct()
 {
    if pidof clash >/dev/null && [ "$router_self_proxy" = 1 ]; then
       kill_streaming_unlock
-      procd_send_signal "openclash" "openclash-watchdog" STOP
+      signal_watchdog STOP
       /etc/init.d/openclash reload "revert" >/dev/null 2>&1
       sleep 3
 
       config_download
 
-      if [ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "$CFG_FILE" ]; then
-         #prevent ruby unexpected error
-         sed -i -E 's/protocol-param: ([^,'"'"'"''}( *#)\n\r]+)/protocol-param: "\1"/g' "$CFG_FILE" 2>/dev/null
-         sed -i '/^ \{0,\}enhanced-mode:/d' "$CFG_FILE" >/dev/null 2>&1
-         config_test
-         if [ $? -ne 0 ]; then
-            LOG_OUT "Error: Config File Tested Faild, Please Check The Log Infos!"
-            change_dns
-            config_error
-            return
-         fi
-         ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-         begin
-         YAML.load_file('$CFG_FILE');
-         rescue Exception => e
-         YAML.LOG('Error: Unable To Parse Config File,【' + e.message + '】');
-         system 'rm -rf ${CFG_FILE} 2>/dev/null'
-         end
-         " 2>/dev/null >> $LOG_FILE
-         if [ $? -ne 0 ]; then
-            LOG_OUT "Error: Ruby Works Abnormally, Please Check The Ruby Library Depends!"
-            only_download=1
-            change_dns
-            config_su_check
-         elif [ ! -f "$CFG_FILE" ]; then
-            LOG_OUT "Config File Format Validation Failed..."
-            change_dns
-            config_error
-         elif ! "$(ruby_read "$CFG_FILE" ".key?('proxies')")" && ! "$(ruby_read "$CFG_FILE" ".key?('proxy-providers')")" ; then
-            LOG_OUT "Error: Updated Config【$name】Has No Proxy Field, Update Exit..."
+      if [ "$DOWNLOAD_RESULT" -eq 0 ]; then
+         if ! yaml_sub_validate || ! config_test; then
             change_dns
             config_error
          else
             change_dns
             config_su_check
          fi
+      elif [ "$DOWNLOAD_RESULT" -eq 2 ]; then
+         change_dns
+         LOG_OUT "Config File【$name】No Change, Do Nothing!"
       else
          change_dns
          config_error
@@ -319,29 +364,40 @@ config_download_direct()
    fi
 }
 
+# The account config has no address of its own, a direct download cannot work.
+config_download_fallback()
+{
+   if [ "$address" = "oixcloud://managed" ]; then
+      config_error
+      return
+   fi
+   LOG_ERROR "Config File【$name】Subscribed Failed, Trying to Download Without Agent..."
+   config_download_direct
+}
+
 server_key_match()
 {
-	local key_match key_word
-	 
+   local key_match key_word
+
    if [ -n "$(echo "$1" |grep "^ \{0,\}$")" ] || [ -n "$(echo "$1" |grep "^\t\{0,\}$")" ]; then
-	    return
+      return
    fi
-	 
+
    if [ -n "$(echo "$1" |grep "&")" ]; then
       key_word=$(echo "$1" |sed 's/&/ /g')
-	    for k in $key_word
-	    do
-	       if [ -z "$k" ]; then
-	          continue
-	       fi
-	       k="(?=.*$k)"
-	       key_match="$key_match$k"
-	    done
-	    key_match="^($key_match).*"
+      for k in $key_word
+      do
+         if [ -z "$k" ]; then
+            continue
+         fi
+         k="(?=.*$k)"
+         key_match="$key_match$k"
+      done
+      key_match="^($key_match).*"
    else
-	    if [ -n "$1" ]; then
-	       key_match="($1)"
-	    fi
+      if [ -n "$1" ]; then
+         key_match="($1)"
+      fi
    fi
 
    if [ "$2" = "keyword" ]; then
@@ -351,7 +407,7 @@ server_key_match()
          key_match_param="$key_match_param|$key_match"
       fi
    elif [ "$2" = "ex_keyword" ]; then
-   	  if [ -z "$key_ex_match_param" ]; then
+        if [ -z "$key_ex_match_param" ]; then
          key_ex_match_param="$key_match"
       else
          key_ex_match_param="$key_ex_match_param|$key_match"
@@ -372,33 +428,59 @@ convert_custom_param()
    fi
 }
 
+build_sub_headers()
+{
+   if [ -z "$sub_headers" ]; then
+      sub_headers="$1"
+   else
+      sub_headers="$sub_headers
+$1"
+   fi
+}
+
 sub_info_get()
 {
-   local section="$1" subscribe_url template_path subscribe_url_param template_path_encode key_match_param key_ex_match_param c_address de_ex_keyword sub_ua append_custom_params
-   config_get_bool "enabled" "$section" "enabled" "1"
-   config_get "name" "$section" "name" ""
-   config_get "sub_convert" "$section" "sub_convert" ""
+   local section="$1" subscribe_url template_path subscribe_url_param template_path_encode key_match_param key_ex_match_param c_address de_ex_keyword sub_ua sub_headers append_custom_params SECRET_KEY DOWNLOAD_URL DOWNLOAD_PARAM oix_token
+   config_get "name" "$section" "name" "config"
+   config_get "sub_convert" "$section" "sub_convert" "0"
    config_get "address" "$section" "address" ""
    config_get "keyword" "$section" "keyword" ""
    config_get "ex_keyword" "$section" "ex_keyword" ""
+   config_get_bool "keyword_option" "$section" "keyword_option" "1"
    config_get "emoji" "$section" "emoji" ""
    config_get "udp" "$section" "udp" ""
    config_get "skip_cert_verify" "$section" "skip_cert_verify" ""
    config_get "sort" "$section" "sort" ""
-   config_get "convert_address" "$section" "convert_address" ""
+   config_get "convert_address" "$section" "convert_address" "https://api.asailor.org/sub"
    config_get "template" "$section" "template" ""
    config_get "node_type" "$section" "node_type" ""
    config_get "rule_provider" "$section" "rule_provider" ""
+   config_get "tfo" "$section" "tfo" ""
+   config_get "tls13" "$section" "tls13" ""
    config_get "custom_template_url" "$section" "custom_template_url" ""
    config_get "de_ex_keyword" "$section" "de_ex_keyword" ""
-   config_get "sub_ua" "$section" "sub_ua" "clash.meta"
+   config_get "sub_ua" "$section" "sub_ua" "clash-verge/v2.5.10"
+   config_list_foreach "$section" "sub_headers" build_sub_headers
+   SECRET_KEY=$(uci_get_age_secret_keys "$name")
 
-   if [ "$enabled" -eq 0 ]; then
-      if [ -n "$2" ]; then
-         if [ "$2" != "$CONFIG_FILE" ] && [ "$2" != "$name" ]; then
-            return
+   CONFIG_FILE="/etc/openclash/config/$name.yaml"
+   CFG_FILE="/tmp/$name.yaml"
+
+   # the account's entry follows the sign-in; an address it still holds is dropped
+   if [ "$name" = "oixCloud" ]; then
+      oix_token=$(uci_get_config "oix_token")
+      case "$oix_token" in
+         *[!0-9a-f]*) oix_token="" ;;
+      esac
+      if [ -n "$oix_token" ] && [ "$address" != "oixcloud://managed" ]; then
+         address="oixcloud://managed"
+         uci -q set openclash."$section".address="$address"
+         uci -q commit openclash
+      elif [ -z "$oix_token" ] && { [ -z "$address" ] || [ "$address" = "oixcloud://managed" ]; }; then
+         if [ "$2" = "$name" ] || [ "$2" = "$CONFIG_FILE" ]; then
+            LOG_ERROR "Config File【$name】Needs An oixCloud Sign-In, Nothing Was Updated"
+            exit_code=1
          fi
-      else
          return
       fi
    fi
@@ -407,69 +489,77 @@ sub_info_get()
       return
    fi
 
-   if [ "$udp" == "true" ]; then
+   if [ "$udp" = "true" ]; then
       udp="&udp=true"
    else
       udp=""
    fi
 
-   if [ "$rule_provider" == "true" ]; then
+   if [ "$rule_provider" = "true" ]; then
       rule_provider="&expand=false&classic=true"
    else
       rule_provider=""
    fi
 
-   if [ -z "$name" ]; then
-      name="config"
-      CONFIG_FILE="/etc/openclash/config/config.yaml"
-      BACKPACK_FILE="/etc/openclash/backup/config.yaml"
+   if [ "$tfo" = "true" ]; then
+      tfo="&tfo=true"
    else
-      CONFIG_FILE="/etc/openclash/config/$name.yaml"
-      BACKPACK_FILE="/etc/openclash/backup/$name.yaml"
+      tfo=""
+   fi
+
+   if [ "$tls13" = "true" ]; then
+      tls13="&tls13=true"
+   else
+      tls13=""
    fi
 
    if [ -n "$2" ] && [ "$2" != "$CONFIG_FILE" ] && [ "$2" != "$name" ]; then
       return
    fi
 
-   if [ ! -z "$keyword" ] || [ ! -z "$ex_keyword" ]; then
-      config_list_foreach "$section" "keyword" server_key_match "keyword"
-      config_list_foreach "$section" "ex_keyword" server_key_match "ex_keyword"
-   fi
+   if [ "$keyword_option" -eq 1 ]; then
+      if [ ! -z "$keyword" ] || [ ! -z "$ex_keyword" ]; then
+         config_list_foreach "$section" "keyword" server_key_match "keyword"
+         config_list_foreach "$section" "ex_keyword" server_key_match "ex_keyword"
+      fi
 
-   if [ -n "$de_ex_keyword" ]; then
-      for i in $de_ex_keyword;
-      do
-      	if [ -z "$key_ex_match_param" ]; then
-      	   key_ex_match_param="($i)"
-      	else
-      	   key_ex_match_param="$key_ex_match_param|($i)"
-        fi
-      done
+      if [ -n "$de_ex_keyword" ]; then
+         for i in $de_ex_keyword;
+         do
+            if [ -z "$key_ex_match_param" ]; then
+               key_ex_match_param="($i)"
+            else
+               key_ex_match_param="$key_ex_match_param|($i)"
+            fi
+         done
+      fi
    fi
-
-   if [ "$sub_convert" -eq 0 ]; then
+   if [ "${sub_convert:-0}" -eq 0 ]; then
       subscribe_url=$address
-   elif [ "$sub_convert" -eq 1 ] && [ -n "$template" ]; then
-      while read line
-      do
-      	subscribe_url=$([ -n "$subscribe_url" ] && echo "$subscribe_url|")$(urlencode "$line")
-      done < <(echo "$address")
-      if [ "$template" != "0" ]; then
-         template_path=$(grep "^$template," /usr/share/openclash/res/sub_ini.list |awk -F ',' '{print $3}' 2>/dev/null)
-      else
-         template_path=$custom_template_url
+   elif [ "${sub_convert:-0}" -eq 1 ]; then
+      while IFS= read -r line; do
+         line=$(echo "$line" | tr -d '\r')
+         subscribe_url=$([ -n "$subscribe_url" ] && echo "$subscribe_url|")$(urlencode "$line")
+      done <<EOF
+$address
+EOF
+      if [ -n "${template:-}" ]; then
+         if [ "$template" != "0" ]; then
+            template_path=$(grep "^$template," /usr/share/openclash/res/sub_ini.list | awk -F ',' '{print $3}' 2>/dev/null)
+         else
+            template_path=$custom_template_url
+         fi
       fi
+      config_list_foreach "$section" "custom_params" convert_custom_param
+      [ -n "$key_match_param" ] && key_match_param="$(urlencode "(?i)$key_match_param")"
+      [ -n "$key_ex_match_param" ] && key_ex_match_param="$(urlencode "(?i)$key_ex_match_param")"
+      template_param=""
       if [ -n "$template_path" ]; then
-         config_list_foreach "$section" "custom_params" convert_custom_param
          template_path_encode=$(urlencode "$template_path")
-         [ -n "$key_match_param" ] && key_match_param="$(urlencode "(?i)$key_match_param")"
-         [ -n "$key_ex_match_param" ] && key_ex_match_param="$(urlencode "(?i)$key_ex_match_param")"
-         subscribe_url_param="?target=clash&new_name=true&url=$subscribe_url&config=$template_path_encode&include=$key_match_param&exclude=$key_ex_match_param&emoji=$emoji&list=false&sort=$sort$udp&scv=$skip_cert_verify&append_type=$node_type&fdn=true$rule_provider$append_custom_params"
-         c_address="$convert_address"
-      else
-         subscribe_url=$address
+         template_param="&config=$template_path_encode"
       fi
+      subscribe_url_param="?target=clash&new_name=true&url=$subscribe_url$template_param&include=$key_match_param&exclude=$key_ex_match_param&emoji=$emoji&list=false&sort=$sort$udp&scv=$skip_cert_verify&append_type=$node_type&fdn=true$rule_provider$tfo$tls13$append_custom_params"
+      c_address="$convert_address"
    else
       subscribe_url=$address
    fi
@@ -477,49 +567,26 @@ sub_info_get()
    LOG_OUT "Start Updating Config File【$name】..."
 
    config_download
-   if [ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "$CFG_FILE" ]; then
-      #prevent ruby unexpected error
-      sed -i -E 's/protocol-param: ([^,'"'"'"''}( *#)\n\r]+)/protocol-param: "\1"/g' "$CFG_FILE" 2>/dev/null
-      sed -i '/^ \{0,\}enhanced-mode:/d' "$CFG_FILE" >/dev/null 2>&1
-      config_test
-      if [ $? -ne 0 ]; then
-         LOG_OUT "Error: Config File Tested Faild, Please Check The Log Infos!"
-         LOG_OUT "Error: Config File【$name】Subscribed Failed, Trying to Download Without Agent..."
-         config_download_direct
-         return
-      fi
-      ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-      begin
-      YAML.load_file('$CFG_FILE');
-      rescue Exception => e
-      YAML.LOG('Error: Unable To Parse Config File,【' + e.message + '】');
-      system 'rm -rf ${CFG_FILE} 2>/dev/null'
-      end
-      " 2>/dev/null >> $LOG_FILE
-      if [ $? -ne 0 ]; then
-         LOG_OUT "Error: Ruby Works Abnormally, Please Check The Ruby Library Depends!"
-         only_download=1
-         config_su_check
-      elif [ ! -f "$CFG_FILE" ]; then
-         LOG_OUT "Config File Format Validation Failed, Trying To Download Without Agent..."
-         config_download_direct
-      elif ! "$(ruby_read "$CFG_FILE" ".key?('proxies')")" && ! "$(ruby_read "$CFG_FILE" ".key?('proxy-providers')")" ; then
-            LOG_OUT "Error: Updated Config【$name】Has No Proxy Field, Trying To Download Without Agent..."
-            config_download_direct
+   if [ "$DOWNLOAD_RESULT" -eq 0 ]; then
+      if ! yaml_sub_validate || ! config_test; then
+         config_download_fallback
       else
          config_su_check
       fi
+   elif [ "$DOWNLOAD_RESULT" -eq 2 ]; then
+      LOG_OUT "Config File【$name】No Change, Do Nothing!"
    else
-      LOG_OUT "Error: Config File【$name】Subscribed Failed, Trying to Download Without Agent..."
-      config_download_direct
+      config_download_fallback
    fi
 }
 
 #分别获取订阅信息进行处理
 config_load "openclash"
 config_foreach sub_info_get "config_subscribe" "$1"
-uci -q delete openclash.config.config_update_path
-uci commit openclash
-
 dec_job_counter_and_restart "$restart"
+# the interval counts from the end of this update
+[ "$update_interval" -gt 0 ] && [ -n "$1" ] && date +%s > "$update_state"
 del_lock
+
+# the caller (luci) judges the update result by this exit code
+exit "$exit_code"

@@ -1,0 +1,86 @@
+<fieldset class="cbi-section">
+<table width="100%"><tr><td>
+<div class="oc">
+    <div class="oix-main-container">
+        <div class="center">
+            <div id="card" class="card">
+                <div id="additional" class="additional">
+                    <div class="user-card">
+                        <div class="img">
+                            <img id="oix_logo" src="/luci-static/resources/openclash/img/oixcloud.png" loading="lazy" title="oixCloud" alt="oixCloud" onerror="return imgerrorfuns(this,this.src)" onclick="return show_more()" />
+                        </div>
+                    </div>
+                    <div class="more-info" id="more_info">
+                        <h1>oixCloud</h1>
+                        <div class="coords" id="oix_it">
+                            <%:Simple & trustworthy%>
+                        </div>
+                    </div>
+                </div>
+                <div class="general">
+                    <h1 id="oix-plan"></h1>
+                    <div class="oix-announcement" id="oix-announcement">
+                        <div id="oix-announcement-banner" class="oix-announcement-banner">
+                            <div class="oix-megaphone-container">
+                                <svg id="oix-megaphone" width="15" height="15"><use href="#oc-icon-megaphone"/></svg>
+                            </div>
+                            <div class="oix-announcement-viewport">
+                                <div id="oix-announcement-content" class="oix-announcement-content"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="oix-info">
+                        <div class="oix-info-left">
+                            <div>
+                                <p>
+                                    <span class="oix-title" title="<%:Plan Expiration Time%>"><%:Plan Expiration Time%>:</span><span class="oix-result" id="oix-plantime" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                                <p>
+                                    <span class="oix-title" title="<%:Account Balances%>"><%:Account Balances%>:</span><span class="oix-result" id="oix-money" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                                <p>
+                                    <span class="oix-title" title="<%:Aff Balances%>"><%:Aff Balances%>:</span><span class="oix-result" id="oix-affmoney" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                                <p>
+                                    <span class="oix-title" title="<%:Account Integral%>"><%:Account Integral%>:</span><span class="oix-result" id="oix-integral" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                            </div>
+                        </div>
+
+                        <div class="oix-info-center">
+                            <div>
+                                <p>
+                                    <span class="oix-title" title="<%:Today Used%>"><%:Today Used%>:</span><span class="oix-result2" id="oix-today-used" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                                <p>
+                                    <span class="oix-title" title="<%:Plan Used%>"><%:Plan Used%>:</span><span class="oix-result2" id="oix-used" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                                <p>
+                                    <span class="oix-title" title="<%:Plan Unused%>"><%:Plan Unused%>:</span><span class="oix-result2" id="oix-unused" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                                <p>
+                                    <span class="oix-title" title="<%:Plan Traffic%>"><%:Plan Traffic%>:</span><span class="oix-result2" id="oix-traffic" title="<%:Collecting data...%>"><%:Collecting data...%></span>
+                                </p>
+                            </div>
+                        </div>
+
+                        <div class="oix-info-right">
+                            <div class="oix-btn-container">
+                                <input type="button" class="btn" value="<%:Checkin%>" onclick="return oix_checkin_btn(this)">
+                            </div>
+                        </div>
+                    </div>
+                    <div class="more">
+                        <p>Powered by <a onclick="return web_oix()" href="javascript:void(0);">oixcloud.com</a></p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+</td></tr></table>
+</fieldset>
+
+<script src="/luci-static/resources/openclash/js/oc-icons.js?v=@OPENCLASH_VERSION@"></script>
+<script src="/luci-static/resources/openclash/js/md-render.min.js?v=@OPENCLASH_VERSION@"></script>
+<script type="text/javascript" src="/cgi-bin/luci/admin/services/openclash/translate_js?f=oixcloud&v=@OPENCLASH_VERSION@&l=<%=luci.i18n.context.lang%>"></script>

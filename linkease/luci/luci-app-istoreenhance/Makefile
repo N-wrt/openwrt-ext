@@ -6,13 +6,11 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI support for KSpeeder
-LUCI_DEPENDS:=+istoreenhance
+LUCI_DEPENDS:=+istoreenhance +luci-lib-linkeaseauth +linkease-app-entry
 LUCI_PKGARCH:=all
-PKG_VERSION:=0.4.1-r2
-# PKG_RELEASE MUST be empty for luci.mk
+PKG_VERSION:=0.9.2-r1
 PKG_RELEASE:=
 
 include $(TOPDIR)/feeds/luci/luci.mk
 
 # call BuildPackage - OpenWrt buildroot signature
-
