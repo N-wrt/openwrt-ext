@@ -706,7 +706,7 @@ function decode64(data)
 	return table.concat(out)
 end
 
-function config_refs(old_file_name, new_file_name)
+function config_refs(old_file_name, new_file_name, cursor)
 	if not old_file_name or old_file_name == "" then return end
 	local old_name_no_ext = filename(basename(old_file_name))
 	local old_file_full = basename(old_file_name)
@@ -800,7 +800,7 @@ function config_refs(old_file_name, new_file_name)
 	end
 
 	-- Account migration commits its selection, references and subscription together.
-	return cursor ~= nil or writer:commit("openclash")
+	return cursor ~= nil or uci:commit("openclash")
 end
 
 -- Stage the references to the managed config on the same cursor as the subscription.
@@ -809,7 +809,7 @@ function oix_migrate_config(cursor, old_path, new_path, select_profile)
 	if not config then return false end
 	if (select_profile or config.config_path == old_path)
 		and not cursor:set("openclash", "config", "config_path", new_path) then return false end
-	if not config_refs(old_path, new_path) then return false end
+	if not config_refs(old_path, new_path, cursor) then return false end
 
 	local ok = true
 	local _, read_error = cursor:foreach("openclash", "config_overwrite", function(s)

@@ -320,7 +320,7 @@ config_su_check()
    fi
    # Same-directory temp keeps the replacement atomic and preserves the file mode
    local temporary="${CONFIG_FILE}.tmp.$$"
-   if ! cp "$CFG_FILE" "$temporary" || ! mv -f "$temporary" "$CONFIG_FILE"; then
+   if ! cp "$CFG_FILE" "$temporary" || ! replace_subscription "$temporary"; then
       rm -f "$temporary"
       LOG_ERROR "Unable to save subscription; existing configuration was kept"
       config_error
@@ -547,10 +547,6 @@ sub_info_get()
       tls13="&tls13=true"
    else
       tls13=""
-   fi
-
-   if [ -n "$2" ] && [ "$2" != "$CONFIG_FILE" ] && [ "$2" != "$name" ]; then
-      return
    fi
 
    if [ "$keyword_option" -eq 1 ]; then
